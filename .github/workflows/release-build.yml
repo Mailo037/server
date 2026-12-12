@@ -54,8 +54,10 @@ jobs:
       - name: Package
         if: inputs.tag != ''
         working-directory: glyph-server
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           NAME="glyph-server-${VERSION}-${{ matrix.target }}"
           mkdir -p dist/stage
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -118,11 +120,13 @@ jobs:
       - name: Verify package and build release tarball
         if: inputs.tag != ''
         working-directory: glyph-server/npm
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          test "$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME#v}"
+          test "$(node -p 'require("./package.json").version')" = "${RELEASE_TAG#v}"
           npm test
           npm pack
-          sha256sum glyph-server-*.tgz > glyph-server-${GITHUB_REF_NAME#v}.tgz.sha256
+          sha256sum glyph-server-*.tgz > "glyph-server-${RELEASE_TAG#v}.tgz.sha256"
       - uses: actions/upload-artifact@v7
         if: inputs.tag != ''
         with:

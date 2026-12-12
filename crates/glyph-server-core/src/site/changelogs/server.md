@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The repository owner now starts server releases manually after the tagged commit passes checks on main. Pushing a tag alone no longer publishes a release.
+
 ## 0.16.1 - 2026-12-12
 
 No new database migrations. Existing owner sessions need a fresh sign-in.
