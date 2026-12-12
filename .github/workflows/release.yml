@@ -44,7 +44,6 @@ jobs:
     needs: authorize
     uses: ./.github/workflows/release-build.yml
     with:
-      sha: ${{ github.sha }}
       tag: ${{ inputs.tag }}
 
   # No inherited or forwarded secrets. Only the called job selects the environment.
