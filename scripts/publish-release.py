@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -62,6 +63,7 @@ def publish(kind, tag, repo, directory):
     sums = directory / 'SHA256SUMS.txt'
     sums.write_text(content, encoding='utf-8', newline='\n')
     subprocess.run(['sh', 'scripts/sign-release.sh', str(sums), repo, tag], check=True)
+    os.environ.pop('GLYPH_RELEASE_KEY', None)
     # API absence must be a genuine 404, never an authentication/network error.
     lookup = subprocess.run(['gh', 'api', f'repos/{repo}/releases/tags/{tag}'],
                             text=True, capture_output=True)
@@ -83,6 +85,10 @@ def publish(kind, tag, repo, directory):
         for name in uploads:
             if digest(downloaded / name) != digest(directory / name):
                 raise ValueError(f'Remote release checksum mismatch: {name}')
+    if kind == 'server':
+        # Leave the draft private if the refs changed during transfer.
+        from check_release import check_refs
+        check_refs(tag, os.environ['GITHUB_SHA'])
     gh('release', 'edit', tag, '--repo', repo, '--draft=false',
        '--latest=false' if '-' in tag else '--latest')
 

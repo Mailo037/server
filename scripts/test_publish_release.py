@@ -1,8 +1,15 @@
 import hashlib
 import importlib.util
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+if __package__:
+    from . import check_release
+else:
+    import check_release
 
 spec = importlib.util.spec_from_file_location('publisher', Path(__file__).with_name('publish-release.py'))
 publisher = importlib.util.module_from_spec(spec)
@@ -10,6 +17,40 @@ spec.loader.exec_module(publisher)
 
 
 class PublicationTests(unittest.TestCase):
+    def test_solo_release_requires_the_tested_tag_and_protected_main(self):
+        sha, other = 'a' * 40, 'b' * 40
+        version = tomllib.loads(Path('Cargo.toml').read_text())['workspace']['package']['version']
+        tag = f'v{version}'
+        branch = {'protected': True, 'commit': {'sha': sha}}
+        ref = {'ref': f'refs/tags/{tag}', 'object': {'type': 'commit', 'sha': sha}}
+        env = {'can_admins_bypass': False, 'deployment_branch_policy': {'custom_branch_policies': True}}
+        rule = {'type': 'branch', 'name': 'main'}
+        policies = {'total_count': 1, 'branch_policies': [rule]}
+        ci = dict(head_sha=sha, head_branch='main', event='push', path='.github/workflows/ci.yml',
+                  status='completed', conclusion='success')
+        runs = {'workflow_runs': [ci]}
+        responses = {
+            'branches/main': branch, f'git/ref/tags/{tag}': ref, 'environments/release': env,
+            'environments/release/deployment-branch-policies': policies,
+            f'actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1': runs,
+        }
+        with patch.object(check_release, 'api', side_effect=responses.__getitem__):
+            check_release.check_release(tag, sha, sha)
+            for bad_tag, bad_sha in [(tag + '-rc', sha), (tag, other), ('v0.0.0', sha)]:
+                with self.assertRaises(ValueError):
+                    check_release.check_release(bad_tag, bad_sha, sha)
+            for obj, change in [
+                (branch, {'protected': False}), (branch['commit'], {'sha': other}),
+                (ref['object'], {'sha': other}), (ref['object'], {'type': 'tag'}),
+                (env, {'can_admins_bypass': True}), (env, {'deployment_branch_policy': None}),
+                (rule, {'type': 'tag'}), (rule, {'name': '*'}),
+                (policies, {'total_count': 2}), (runs, {'workflow_runs': []}),
+                (ci, {'event': 'pull_request'}), (ci, {'head_sha': other}),
+                (ci, {'status': 'in_progress'}), (ci, {'conclusion': 'failure'}),
+            ]:
+                with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
+                    check_release.check_release(tag, sha, sha)
+
     def test_complete_build_and_windows_binary_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
