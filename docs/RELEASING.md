@@ -28,7 +28,10 @@ Only after reviewing and merging the workflow change, before creating a tag:
    through GitHub as `GLYPH_SOLO_RELEASE_KEY` **only** in `release`. Neither
    name may exist at repository or organization scope. The new name keeps
    earlier workflow versions from referencing the new environment secret.
-   The reusable signer receives no caller secrets and fails without its key.
+   The authorization job runs outside the environment and rejects either
+   key name if it has a value there. The build receives no signing secrets.
+   The separate signing job in `release.yml` selects `release` directly and
+   exposes the key only to the signing step. A missing key stops publication.
 4. Keep npm trusted publishing bound to `glyphmusic/server` and `npm.yml`.
    No npm token is needed. Stop if these restrictions cannot be enforced.
 
