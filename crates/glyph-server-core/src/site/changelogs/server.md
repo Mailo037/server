@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.2 - 2026-12-12
+
+### Fixed
+
+- Restore signed server downloads and npm installation after the 0.16.1 release stopped before publication.
+- The server and CLI include the security changes listed under 0.16.1. Existing owner sessions need a fresh sign-in.
+
 ## 0.16.1 - 2026-12-12
 
 No new database migrations. Existing owner sessions need a fresh sign-in.
