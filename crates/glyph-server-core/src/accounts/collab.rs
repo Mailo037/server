@@ -259,6 +259,9 @@ impl Accounts {
         if owner.id == me.id {
             return Ok((owner, true));
         }
+        if self.store.blocked_pair(&me.id, &owner.id).await.map_err(store_err)? {
+            return Err(gone());
+        }
         let members = self.store.collab_members(&owner.id, id).await.map_err(store_err)?;
         if members.iter().any(|(m, _)| m == &me.id) {
             Ok((owner, false))
@@ -442,7 +445,7 @@ impl Accounts {
             return Err(gone());
         }
         let inv = self.store.invite(code).await.map_err(store_err)?.ok_or_else(gone)?;
-        if inv.invitee_id.as_deref().is_some_and(|to| to != me.id) {
+        if inv.invitee_id.as_deref().is_some_and(|to| to != me.id) || self.store.blocked_pair(&me.id, &inv.owner_id).await.map_err(store_err)? {
             return Err(gone());
         }
         Ok(inv)
@@ -566,6 +569,9 @@ impl Accounts {
             let gone = || ApiErr::not_found("no such user");
             let h = normalize_handle(h).map_err(|_| gone())?;
             let target = self.store.user_by_handle(&h).await.map_err(store_err)?.ok_or_else(gone)?;
+            if self.store.blocked_pair(&owner.id, &target.id).await.map_err(store_err)? {
+                return Err(gone());
+            }
             if target.id == owner.id {
                 return Err(ApiErr::bad_request("you cannot invite yourself"));
             }
@@ -787,11 +793,11 @@ impl Accounts {
         let profiles = if (3..=22).contains(&handle.len()) && handle.bytes().any(|b| b.is_ascii_alphanumeric())
             && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            self.store.search_public_profiles(handle, 10).await.map_err(store_err)?
+            self.store.search_public_profiles(&a.user.id, handle, 10).await.map_err(store_err)?
         } else {
             Vec::new()
         };
-        let rows = self.store.search_public_playlists(&query, SEARCH_MAX).await.map_err(store_err)?;
+        let rows = self.store.search_public_playlists(&a.user.id, &query, SEARCH_MAX).await.map_err(store_err)?;
         let mut owners: BTreeMap<String, Option<Person>> = BTreeMap::new();
         let mut playlists = Vec::new();
         for r in rows {

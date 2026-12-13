@@ -1056,6 +1056,68 @@ fn share_links_need_an_account_and_die_with_it() {
 }
 
 #[test]
+fn profile_audience_and_blocks_follow_the_signed_in_viewer() {
+    use serde_json::{json, Value::Null};
+    let t = setup();
+    let (a, _, _) = sign_up(&t, "alice");
+    let (b, _, _) = sign_up(&t, "bobby");
+    let alice = |m, path: &str, body| call(&t, m, path, body, Some(&a.access_token));
+    let bob = |m, path: &str| call(&t, m, path, Null, Some(&b.access_token));
+    let view = || bob(Method::Get, "/v1/profiles/alice").1;
+    let follow = "/v1/profiles/alice/follow";
+    let block = "/v1/profiles/bobby/block";
+    assert_eq!(alice(Method::Patch, "/v1/profile", json!({"public":true, "show_top":true})).1["taste_match"], "mutual");
+    assert_eq!(call(&t, Method::Patch, "/v1/profile", json!({"public":true}), Some(&b.access_token)).0, 200);
+    assert_eq!(call(&t, Method::Patch, "/v1/profile", json!({"show_top":true}), Some(&b.access_token)).0, 200);
+    let summary = json!({"genres":[["Indie",80]],"moods":[["Chill",80]],"eras":[]});
+    let top = json!({"tracks":[{"title":"Test","artist":"Aster"}],"match_summary":summary});
+    let other = json!({"tracks":[{"title":"Else","artist":"Fern"}],"match_summary":{
+        "genres":[["indie",75],["Pop",25]],"moods":[["Chill",100]],"eras":[["2010s",100]]}});
+    assert_eq!(call(&t, Method::Put, "/v1/profile/top", other, Some(&b.access_token)).0, 200);
+    assert_eq!(alice(Method::Put, "/v1/profile/top", top.clone()).0, 200);
+    let mut invalid = top.clone();
+    invalid["match_summary"]["history"] = json!(["private"]);
+    assert_eq!(alice(Method::Put, "/v1/profile/top", invalid).0, 400);
+    assert_eq!(bob(Method::Put, follow).1["match_summary"], Null);
+    assert_eq!(view()["top"], top["tracks"]);
+    assert_eq!(view()["match_summary"], Null);
+    assert_eq!(view()["match_percent"], Null);
+    assert_eq!(alice(Method::Put, "/v1/profiles/bobby/follow", Null).0, 200);
+    // No shared artists. Decades are missing on one side, so (45 * .75 + 25) / 85 rounds to 69%.
+    assert_eq!(view()["match_percent"], 69);
+    assert_eq!(view()["match_summary"], Null);
+    assert_eq!(alice(Method::Get, "/v1/profiles/bobby", Null).1["match_percent"], 69);
+    assert_eq!(bob(Method::Delete, follow).1["match_percent"], Null);
+    assert_eq!(view()["match_summary"], Null);
+    assert_eq!(view()["match_percent"], Null);
+    assert_eq!(bob(Method::Put, follow).1["match_percent"], 69);
+    assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"everyone"})).0, 200);
+    assert_eq!(view()["can_match"], true);
+    assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"nobody"})).0, 200);
+    assert_eq!(bob(Method::Put, follow).1["can_match"], false);
+    assert_eq!(view()["can_match"], false);
+    assert_eq!(view()["match_summary"], Null);
+    assert_eq!(view()["match_percent"], Null);
+    assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"everyone"})).0, 200);
+    assert_eq!(view()["match_summary"], Null);
+    assert_eq!(view()["match_percent"], Null);
+    assert_eq!(view()["top"], top["tracks"]);
+    assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"bad"})).0, 400);
+    assert_eq!(alice(Method::Put, "/v1/profiles/alice/block", Null).0, 400);
+    assert_eq!(alice(Method::Put, block, Null).0, 200);
+    assert_eq!(alice(Method::Get, "/v1/profile", Null).1["blocked"], json!(["bobby"]));
+    assert_eq!(bob(Method::Get, "/v1/profiles/@Alice").0, 404);
+    assert_eq!(bob(Method::Put, follow).0, 404);
+    assert_eq!(alice(Method::Get, "/v1/profiles/bobby", Null).0, 404);
+    assert_eq!(bob(Method::Delete, "/v1/profiles/alice/block").0, 200);
+    assert_eq!(bob(Method::Get, "/v1/profiles/alice").0, 404);
+    assert_eq!(alice(Method::Delete, block, Null).0, 200);
+    let restored = view();
+    assert_eq!(restored["followers"], 0);
+    assert_eq!(restored["following"], 0);
+}
+
+#[test]
 fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     let t = setup();
     let (owner, _, _) = sign_up(&t, "owner");
@@ -1104,6 +1166,13 @@ fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     assert_eq!(r.status, 200);
     assert_eq!(&r.bytes().unwrap()[8..12], b"WEBP");
     assert_eq!(::image::load_from_memory(r.bytes().unwrap()).unwrap().to_rgba8().get_pixel(0,0).0, [10,20,30,255]);
+    let block = "/v1/profiles/viewer/block";
+    assert_eq!(call(&t, Method::Put, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
+    for headers in [vec![], bearer(&viewer)] {
+        let r = block_on(t.s.handle(Request::new(Method::Get, &format!("/v1/profiles/owner/images/{pic_sha}"), headers, vec![], None)));
+        assert_eq!(r.status, 404);
+    }
+    assert_eq!(call(&t, Method::Delete, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
     let pic2 = make_pic([30,20,10,255]);
     block_on(t.s.handle(Request::new(Method::Put, "/v1/profile/avatar", bearer(&owner), pic2, None)));
     assert!(!t.blobs.objects.lock().unwrap().contains_key(&format!("users/{}/profile/{pic_sha}", owner.account.id)));
@@ -2040,6 +2109,13 @@ fn collab_invite_link_accept_edit_and_leave() {
     assert_eq!(s, 400);
     let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
     assert_eq!((list["playlists"].as_array().map(|a| a.len()), list["playlists"][0]["owner"]["handle"].as_str(), list["owned"].as_array().map(|a| a.len())), (Some(1), Some("cowner"), Some(0)));
+    // A block suspends access even for an existing member with a known link.
+    let block = "/v1/profiles/cfriend/block";
+    assert_eq!(call(&t, Method::Put, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
+    assert_eq!(call(&t, Method::Get, "/v1/collab/cowner/p1", serde_json::Value::Null, Some(&friend.access_token)).0, 404);
+    assert_eq!(call(&t, Method::Post, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token)).0, 404);
+    assert_eq!(call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token)).1["playlists"], serde_json::json!([]));
+    assert_eq!(call(&t, Method::Delete, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
     // The link stays open for others.
     let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&stranger.access_token));
     assert_eq!(s, 200);
@@ -2202,6 +2278,14 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     assert_eq!((v["playlists"][0]["owner"]["handle"].as_str(), v["playlists"][0]["name"].as_str(), v["playlists"][0]["songs"].as_u64()), (Some("sowner"), Some("Summer Mix"), Some(2)));
     assert!(ids(&search("mix").1).contains(&"p1".to_string()));
     assert!(ids(&search("winter").1).is_empty());
+
+    // A block also hides indexed results and direct access to a shown playlist.
+    let block = "/v1/profiles/sviewer/block";
+    assert_eq!(call(&t, Method::Put, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
+    assert!(ids(&search("summer").1).is_empty());
+    assert_eq!(search("sowner").1["profiles"], serde_json::json!([]));
+    assert_eq!(call(&t, Method::Get, "/v1/profiles/sowner/playlists/p1", serde_json::Value::Null, Some(&viewer.access_token)).0, 404);
+    assert_eq!(call(&t, Method::Delete, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
 
     // A newer push of a shown playlist updates the row.
     let (_, rev) = synced_playlist(&t, &owner.access_token, "p1");

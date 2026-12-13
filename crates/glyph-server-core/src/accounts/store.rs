@@ -216,6 +216,15 @@ pub struct Item {
     pub rev: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TasteMatch {
+    Everyone,
+    #[default]
+    Mutual,
+    Nobody,
+}
+
 /// Profile settings of an account (see `accounts::profile`). Absent = default:
 /// private, no songs, nothing shown.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -243,6 +252,7 @@ pub struct Profile {
     pub show_now: bool,
     /// The top artists are shown.
     pub show_artists: bool,
+    pub taste_match: TasteMatch,
     /// JSON array of the top artist names.
     pub artists: Option<String>,
     /// Section order the owner picked (`now`, `playlists`, `top`, `recent`, `artists`).
@@ -357,7 +367,15 @@ pub trait AccountStore: MaybeSendSync {
     async fn delete_share(&self, user_id: &str, id: &str) -> StoreResult<bool>;
     async fn profile(&self, user_id: &str) -> StoreResult<Option<Profile>>;
     /// Insert or replace (`delete_user` removes it).
-    async fn put_profile(&self, user_id: &str, profile: &Profile) -> StoreResult<()>;
+    async fn put_profile(&self, user_id: &str, profile: &Profile) -> StoreResult<()> {
+        self.save_profile(user_id, profile, None).await
+    }
+    /// Background uploads must never overwrite a newer audience choice.
+    async fn save_profile(&self, user_id: &str, profile: &Profile, audience: Option<TasteMatch>) -> StoreResult<()>;
+    async fn set_user_block(&self, me: &str, other: &str, on: bool) -> StoreResult<()>;
+    async fn blocked_handles(&self, me: &str) -> StoreResult<Vec<String>>;
+    async fn has_blocks(&self, me: &str) -> StoreResult<bool>;
+    async fn blocked_pair(&self, me: &str, other: &str) -> StoreResult<bool>;
 
     // ---- Collaborative playlists (see `accounts::collab`).
 
@@ -412,12 +430,12 @@ pub trait AccountStore: MaybeSendSync {
     async fn delete_public_playlist(&self, _owner_id: &str, _playlist_id: &str) -> StoreResult<()> {
         Ok(())
     }
-    async fn search_public_profiles(&self, _query: &str, _limit: u32) -> StoreResult<Vec<ProfileHit>> {
+    async fn search_public_profiles(&self, _viewer: &str, _query: &str, _limit: u32) -> StoreResult<Vec<ProfileHit>> {
         Ok(Vec::new())
     }
 
     /// Only readable playlists shown on public profiles.
-    async fn search_public_playlists(&self, _query_lc: &str, _limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
+    async fn search_public_playlists(&self, _viewer: &str, _query_lc: &str, _limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
         Ok(Vec::new())
     }
 
@@ -457,14 +475,13 @@ pub trait AccountStore: MaybeSendSync {
     async fn artist_follow_count(&self, _artist_key: &str) -> StoreResult<u64> {
         Ok(0)
     }
-    /// Removes all artist follows belonging to `voter_hash`.
     /// `follower` follows `followee` (`on`) or stops.
     async fn set_user_follow(&self, _follower: &str, _followee: &str, _on: bool, _now: u64) -> StoreResult<()> {
         Ok(())
     }
-    /// Followers and following of `user_id`, and whether `viewer` follows them.
-    async fn user_follow_stats(&self, _user_id: &str, _viewer: Option<&str>) -> StoreResult<(u64, u64, bool)> {
-        Ok((0, 0, false))
+    /// Follower and following counts, then whether the viewer follows this user and vice versa.
+    async fn user_follow_stats(&self, _user_id: &str, _viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {
+        Ok((0, 0, false, false))
     }
     async fn delete_artist_follows_for_voter(&self, _voter_hash: &str) -> StoreResult<()> {
         Ok(())
@@ -583,6 +600,7 @@ struct Mem {
     admins: Vec<String>,
     mailbox: BTreeMap<(String, String), (String, u64)>,
     artist_follows: BTreeMap<(String, String), u64>,
+    user_blocks: std::collections::BTreeSet<(String, String)>,
     /// (follower, followee) -> since.
     user_follows: BTreeMap<(String, String), u64>,
     unavailable_tracks: BTreeMap<String, (Option<String>, u64)>,
@@ -591,6 +609,12 @@ struct Mem {
     community_plays: BTreeMap<(String, String, u64), (u32, u64)>,
     /// (query_key, song_key) -> SearchPickStat.
     search_picks: BTreeMap<(String, String), SearchPickStat>,
+}
+
+impl Mem {
+    fn blocked(&self, me: &str, other: &str) -> bool {
+        self.user_blocks.contains(&(me.into(), other.into())) || self.user_blocks.contains(&(other.into(), me.into()))
+    }
 }
 
 /// Aggregate search-click listen stats for one song under a query.
@@ -705,6 +729,7 @@ impl AccountStore for MemStore {
         m.members.retain(|(o, _, mem), _| o != user_id && mem != user_id);
         m.invites.retain(|_, i| i.owner_id != user_id && i.invitee_id.as_deref() != Some(user_id));
         m.public_playlists.retain(|(o, _), _| o != user_id);
+        m.user_blocks.retain(|(a, b)| a != user_id && b != user_id);
         m.user_follows.retain(|(a, b), _| a != user_id && b != user_id);
         m.mailbox.remove(&(super::profile::NOW_SCOPE.to_string(), user_id.to_string()));
         let sess_scope = format!("mcp_sess:{user_id}");
@@ -949,10 +974,11 @@ impl AccountStore for MemStore {
     async fn profile(&self, user_id: &str) -> StoreResult<Option<Profile>> {
         Ok(self.m.lock().unwrap().profiles.get(user_id).cloned())
     }
-    async fn put_profile(&self, user_id: &str, profile: &Profile) -> StoreResult<()> {
+    async fn save_profile(&self, user_id: &str, profile: &Profile, audience: Option<TasteMatch>) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
         if m.users.contains_key(user_id) {
-            m.profiles.insert(user_id.to_string(), profile.clone());
+            let taste_match = audience.or_else(|| m.profiles.get(user_id).map(|p| p.taste_match)).unwrap_or_default();
+            m.profiles.insert(user_id.to_string(), Profile { taste_match, ..profile.clone() });
         }
         Ok(())
     }
@@ -970,7 +996,7 @@ impl AccountStore for MemStore {
     }
     async fn collab_add_member(&self, owner_id: &str, playlist_id: &str, member_id: &str, now: u64) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
-        if m.users.contains_key(owner_id) && m.users.contains_key(member_id) {
+        if m.users.contains_key(owner_id) && m.users.contains_key(member_id) && !m.blocked(owner_id, member_id) {
             m.members.entry((owner_id.into(), playlist_id.into(), member_id.into())).or_insert(now);
         }
         Ok(())
@@ -980,7 +1006,7 @@ impl AccountStore for MemStore {
     }
     async fn collab_memberships(&self, member_id: &str) -> StoreResult<Vec<(String, String)>> {
         let m = self.m.lock().unwrap();
-        Ok(m.members.keys().filter(|(_, _, mem)| mem == member_id).map(|(o, p, _)| (o.clone(), p.clone())).collect())
+        Ok(m.members.keys().filter(|(owner, _, mem)| mem == member_id && !m.blocked(owner, member_id)).map(|(o, p, _)| (o.clone(), p.clone())).collect())
     }
     async fn collab_member_playlists(&self, owner_id: &str) -> StoreResult<Vec<String>> {
         let m = self.m.lock().unwrap();
@@ -989,7 +1015,10 @@ impl AccountStore for MemStore {
         Ok(v)
     }
     async fn put_invite(&self, invite: &Invite) -> StoreResult<()> {
-        self.m.lock().unwrap().invites.insert(invite.code.clone(), invite.clone());
+        let mut m = self.m.lock().unwrap();
+        if !invite.invitee_id.as_ref().is_some_and(|to| m.blocked(&invite.owner_id, to)) {
+            m.invites.insert(invite.code.clone(), invite.clone());
+        }
         Ok(())
     }
     async fn invite(&self, code: &str) -> StoreResult<Option<Invite>> {
@@ -1032,21 +1061,21 @@ impl AccountStore for MemStore {
         self.m.lock().unwrap().public_playlists.remove(&(owner_id.to_string(), playlist_id.to_string()));
         Ok(())
     }
-    async fn search_public_profiles(&self, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
+    async fn search_public_profiles(&self, viewer: &str, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
         let m = self.m.lock().unwrap();
         let rows = m.users.values().filter_map(|u| {
             let p = m.profiles.get(&u.id)?;
-            p.public.then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
+            (p.public && !m.blocked(viewer, &u.id)).then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
         }).collect();
         Ok(rank_public(rows, query, limit, |p| &p.handle))
     }
 
-    async fn search_public_playlists(&self, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
+    async fn search_public_playlists(&self, viewer: &str, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
         let m = self.m.lock().unwrap();
         let mut v: Vec<PublicPlaylist> = m
             .public_playlists
             .values()
-            .filter(|r| m.profiles.get(&r.owner_id).is_some_and(|p| p.public))
+            .filter(|r| !m.blocked(viewer, &r.owner_id) && m.profiles.get(&r.owner_id).is_some_and(|p| p.public))
             .cloned()
             .collect();
         v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.owner_id.cmp(&b.owner_id)).then_with(|| a.playlist_id.cmp(&b.playlist_id)));
@@ -1107,10 +1136,41 @@ impl AccountStore for MemStore {
         Ok(())
     }
 
+    async fn blocked_pair(&self, me: &str, other: &str) -> StoreResult<bool> {
+        Ok(self.m.lock().unwrap().blocked(me, other))
+    }
+
+    async fn has_blocks(&self, me: &str) -> StoreResult<bool> {
+        Ok(self.m.lock().unwrap().user_blocks.iter().any(|(id, _)| id == me))
+    }
+
+    async fn blocked_handles(&self, me: &str) -> StoreResult<Vec<String>> {
+        let m = self.m.lock().unwrap();
+        let mut handles: Vec<_> = m.user_blocks.iter().filter(|(a, _)| a == me)
+            .filter_map(|(_, id)| m.users.get(id).map(|u| u.handle.clone())).collect();
+        handles.sort();
+        Ok(handles)
+    }
+
+    async fn set_user_block(&self, me: &str, other: &str, on: bool) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        let pair = (me.to_string(), other.to_string());
+        if on {
+            m.user_follows.remove(&pair);
+            m.user_follows.remove(&(other.into(), me.into()));
+            m.invites.retain(|_, i| !((i.owner_id == me && i.invitee_id.as_deref() == Some(other))
+                || (i.owner_id == other && i.invitee_id.as_deref() == Some(me))));
+            m.user_blocks.insert(pair);
+        } else {
+            m.user_blocks.remove(&pair);
+        }
+        Ok(())
+    }
+
     async fn set_user_follow(&self, follower: &str, followee: &str, on: bool, now: u64) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
         let k = (follower.to_string(), followee.to_string());
-        if on {
+        if on && !m.blocked(follower, followee) {
             m.user_follows.entry(k).or_insert(now);
         } else {
             m.user_follows.remove(&k);
@@ -1118,12 +1178,13 @@ impl AccountStore for MemStore {
         Ok(())
     }
 
-    async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool)> {
+    async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {
         let m = self.m.lock().unwrap();
         let followers = m.user_follows.keys().filter(|(_, b)| b == user_id).count() as u64;
         let following = m.user_follows.keys().filter(|(a, _)| a == user_id).count() as u64;
         let follows = viewer.is_some_and(|v| m.user_follows.contains_key(&(v.to_string(), user_id.to_string())));
-        Ok((followers, following, follows))
+        let follows_back = viewer.is_some_and(|v| m.user_follows.contains_key(&(user_id.into(), v.into())));
+        Ok((followers, following, follows, follows_back))
     }
 
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {

@@ -1,12 +1,6 @@
-# Glyph server 0.16.2 - 2026-12-12
+# Glyph server 0.16.3 - 2026-12-13
 
-This release includes the security changes from 0.16.1, which did not reach GitHub Releases or npm.
-
-- Apply account and device restrictions consistently across sessions and cached searches.
-- Enforce single use for approved logins, supporter codes and signed Companion commands.
-- Persist and revoke owner sessions reliably. Existing owner sessions need a fresh sign-in.
-- Publish signed downloads from a separate signing job after the repository owner selects a tested commit on `main`.
-
-No new database migrations. The Worker needs its existing D1 binding.
-
-See the [server changelog](https://github.com/glyphmusic/server/blob/v0.16.2/CHANGELOG.md) for details.
+- Calculate Taste Match from positive genre, mood and decade shares plus top artists. Only the overall percentage goes to eligible viewers. Older clients can still send their top songs without a taste summary.
+- Check Taste Match visibility for each viewer and return the updated permission immediately after a follow or unfollow.
+- Enforce account blocks on profiles, images, search, follows and shared playlists. Remove both follows and pending direct invitations when blocking. Existing playlist memberships are suspended until unblocked.
+- Apply D1 migration `0029_profile_privacy.sql` before updating the Worker. It adds the Taste Match audience and account blocks. Restored line breaks in `0021_profile_social.sql` so fresh databases create the social fields and follow table.

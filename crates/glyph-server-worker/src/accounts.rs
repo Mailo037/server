@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
     AccountStats, AccountStore, BlobStore, Device, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
-    StoreResult, User, UserSummary,
+    StoreResult, TasteMatch, User, UserSummary,
 };
 use glyph_server_core::accounts::Entropy;
 use serde::de::DeserializeOwned;
@@ -18,10 +18,10 @@ use worker::{D1Database, D1PreparedStatement};
 
 // Bound D1 transfer and edit-distance work. Prefer exact and literal hits,
 // then candidates sharing pieces of the longest word, even after a typo.
-fn search_candidates(column: &str, query: &str) -> (String, Vec<JsValue>) {
+fn search_candidates(column: &str, query: &str, viewer: &str) -> (String, Vec<JsValue>) {
     let word = query.split(|c: char| !c.is_alphanumeric()).max_by_key(|w| w.chars().count()).unwrap_or("");
     let chars: Vec<char> = word.chars().collect();
-    let mut args = vec![s(query)];
+    let mut args = vec![s(query), s(viewer)];
     let mut scores = Vec::new();
     if chars.len() >= 3 {
         let parts = if chars.len() >= 7 { 5 } else { 3 };
@@ -32,7 +32,8 @@ fn search_candidates(column: &str, query: &str) -> (String, Vec<JsValue>) {
         }
     }
     let score = if scores.is_empty() { "0".into() } else { scores.join(" + ") };
-    let sql = format!("(instr({column}, ?1) > 0 OR ({score}) > 0)
+    let sql = format!("NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = f.user_id)
+        AND (instr({column}, ?1) > 0 OR ({score}) > 0)
         ORDER BY CASE WHEN {column} = ?1 THEN 10 WHEN instr({column}, ?1) = 1 THEN 9
         WHEN instr({column}, ?1) > 0 THEN 8 ELSE ({score}) END DESC");
     (sql, args)
@@ -824,6 +825,7 @@ impl AccountStore for D1Store {
             show_now: u8,
             #[serde(default)]
             show_artists: u8,
+            taste_match: TasteMatch,
             #[serde(default)]
             artists: Option<String>,
             #[serde(default)]
@@ -831,7 +833,7 @@ impl AccountStore for D1Store {
             updated_at: u64,
         }
         let r = self
-            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
+            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match FROM profiles WHERE user_id = ?1", &[s(user_id)])
             .await?;
         Ok(r.map(|r| Profile {
             public: r.public != 0,
@@ -847,21 +849,30 @@ impl AccountStore for D1Store {
             color: r.color,
             show_now: r.show_now != 0,
             show_artists: r.show_artists != 0,
+            taste_match: r.taste_match,
             artists: r.artists,
             sections: r.sections.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
             updated_at: r.updated_at,
         }))
     }
 
-    async fn put_profile(&self, user_id: &str, p: &Profile) -> StoreResult<()> {
+    async fn save_profile(&self, user_id: &str, p: &Profile, audience: Option<TasteMatch>) -> StoreResult<()> {
+        let audience = match audience {
+            Some(TasteMatch::Everyone) => s("everyone"),
+            Some(TasteMatch::Mutual) => s("mutual"),
+            Some(TasteMatch::Nobody) => s("nobody"),
+            None => JsValue::NULL,
+        };
         let playlists = serde_json::to_string(&p.playlists).unwrap_or_else(|_| "[]".into());
         let badges = serde_json::to_string(&p.badges).unwrap_or_else(|_| "[]".into());
         let links = serde_json::to_string(&p.links).unwrap_or_else(|_| "[]".into());
         let sections = serde_json::to_string(&p.sections).unwrap_or_else(|_| "[]".into());
         self.run(
-            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at)],
+            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                    COALESCE(?18, (SELECT taste_match FROM profiles WHERE user_id = ?1), 'mutual')
+             WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at), audience],
         )
         .await
         .map(|_| ())
@@ -910,7 +921,8 @@ impl AccountStore for D1Store {
     async fn collab_add_member(&self, owner_id: &str, playlist_id: &str, member_id: &str, now: u64) -> StoreResult<()> {
         self.run(
             "INSERT OR IGNORE INTO playlist_members (owner_id, playlist_id, member_id, added_at)
-             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1) AND EXISTS (SELECT 1 FROM users WHERE id = ?3)",
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1) AND EXISTS (SELECT 1 FROM users WHERE id = ?3)
+             AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = ?3)",
             &[s(owner_id), s(playlist_id), s(member_id), n(now)],
         )
         .await
@@ -931,7 +943,7 @@ impl AccountStore for D1Store {
             playlist_id: String,
         }
         Ok(self
-            .all::<Row>("SELECT owner_id, playlist_id FROM playlist_members WHERE member_id = ?1 ORDER BY added_at LIMIT 500", &[s(member_id)])
+            .all::<Row>("SELECT owner_id, playlist_id FROM playlist_members WHERE member_id = ?1 AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = owner_id) ORDER BY added_at LIMIT 500", &[s(member_id)])
             .await?
             .into_iter()
             .map(|r| (r.owner_id, r.playlist_id))
@@ -953,7 +965,8 @@ impl AccountStore for D1Store {
 
     async fn put_invite(&self, i: &Invite) -> StoreResult<()> {
         self.run(
-            "INSERT OR REPLACE INTO playlist_invites (code, owner_id, playlist_id, invitee_id, name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO playlist_invites (code, owner_id, playlist_id, invitee_id, name, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = ?4)",
             &[s(&i.code), s(&i.owner_id), s(&i.playlist_id), opt(&i.invitee_id), s(&i.name), n(i.created_at)],
         )
         .await
@@ -1021,8 +1034,8 @@ impl AccountStore for D1Store {
         self.run("DELETE FROM public_playlists WHERE owner_id = ?1 AND playlist_id = ?2", &[s(owner_id), s(playlist_id)]).await.map(|_| ())
     }
 
-    async fn search_public_profiles(&self, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
-        let (search, args) = search_candidates("u.handle", query);
+    async fn search_public_profiles(&self, viewer: &str, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
+        let (search, args) = search_candidates("u.handle", query, viewer);
         let rows = self.all::<ProfileHit>(&format!(
             "SELECT u.handle, f.avatar FROM profiles f JOIN users u ON u.id = f.user_id
              WHERE f.public = 1 AND {search}, abs(length(u.handle) - length(?1)), u.handle LIMIT 256"
@@ -1030,7 +1043,7 @@ impl AccountStore for D1Store {
         Ok(rank_public(rows, query, limit, |p| &p.handle))
     }
 
-    async fn search_public_playlists(&self, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
+    async fn search_public_playlists(&self, viewer: &str, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
         #[derive(Deserialize)]
         struct Row {
             owner_id: String,
@@ -1041,7 +1054,7 @@ impl AccountStore for D1Store {
             created_at: Option<u64>,
             updated_at: u64,
         }
-        let (search, args) = search_candidates("p.name_lc", query_lc);
+        let (search, args) = search_candidates("p.name_lc", query_lc, viewer);
         let rows = self.all::<Row>(&format!(
             "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.created_at, p.updated_at
              FROM public_playlists p JOIN profiles f ON f.user_id = p.owner_id AND f.public = 1
@@ -1160,10 +1173,51 @@ impl AccountStore for D1Store {
         self.batch(stmts).await.map(|_| ())
     }
 
+    async fn blocked_pair(&self, me: &str, other: &str) -> StoreResult<bool> {
+        #[derive(Deserialize)]
+        struct Hit { present: u8 }
+        let row = self.first::<Hit>("SELECT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = ?2) AS present",
+            &[s(me), s(other)]).await?;
+        Ok(row.is_none_or(|r| r.present != 0))
+    }
+
+    async fn has_blocks(&self, me: &str) -> StoreResult<bool> {
+        #[derive(Deserialize)]
+        struct Hit { present: u8 }
+        let row = self.first::<Hit>("SELECT EXISTS (SELECT 1 FROM user_blocks WHERE blocker_id = ?1) AS present",
+            &[s(me)]).await?;
+        Ok(row.is_none_or(|r| r.present != 0))
+    }
+
+    async fn blocked_handles(&self, me: &str) -> StoreResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Row { handle: String }
+        let rows = self.all::<Row>("SELECT u.handle FROM user_blocks b JOIN users u ON u.id = b.blocked_id
+            WHERE b.blocker_id = ?1 ORDER BY u.handle", &[s(me)]).await?;
+        Ok(rows.into_iter().map(|r| r.handle).collect())
+    }
+
+    async fn set_user_block(&self, me: &str, other: &str, on: bool) -> StoreResult<()> {
+        let args = [s(me), s(other)];
+        if on {
+            self.batch(vec![
+                self.stmt("INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id) VALUES (?1, ?2)", &args)?,
+                self.stmt("DELETE FROM user_follows WHERE (follower_id = ?1 AND followee_id = ?2)
+                    OR (follower_id = ?2 AND followee_id = ?1)", &args)?,
+                self.stmt("DELETE FROM playlist_invites WHERE (owner_id = ?1 AND invitee_id = ?2)
+                    OR (owner_id = ?2 AND invitee_id = ?1)", &args)?,
+            ]).await?;
+        } else {
+            self.run("DELETE FROM user_blocks WHERE blocker_id = ?1 AND blocked_id = ?2", &args).await?;
+        }
+        Ok(())
+    }
+
     async fn set_user_follow(&self, follower: &str, followee: &str, on: bool, now: u64) -> StoreResult<()> {
         if on {
             self.run(
-                "INSERT OR IGNORE INTO user_follows (follower_id, followee_id, created_at) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO user_follows (follower_id, followee_id, created_at)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = ?2)",
                 &[s(follower), s(followee), n(now)],
             )
             .await?;
@@ -1173,22 +1227,24 @@ impl AccountStore for D1Store {
         Ok(())
     }
 
-    async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool)> {
+    async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {
         #[derive(Deserialize)]
         struct R {
             followers: u64,
             following: u64,
             follows: u64,
+            follows_back: u64,
         }
         let r = self
             .first::<R>(
                 "SELECT (SELECT COUNT(*) FROM user_follows WHERE followee_id = ?1) AS followers,
                         (SELECT COUNT(*) FROM user_follows WHERE follower_id = ?1) AS following,
-                        (SELECT COUNT(*) FROM user_follows WHERE follower_id = ?2 AND followee_id = ?1) AS follows",
+                        (SELECT COUNT(*) FROM user_follows WHERE follower_id = ?2 AND followee_id = ?1) AS follows,
+                        (SELECT COUNT(*) FROM user_follows WHERE follower_id = ?1 AND followee_id = ?2) AS follows_back",
                 &[s(user_id), s(viewer.unwrap_or(""))],
             )
             .await?;
-        Ok(r.map_or((0, 0, false), |r| (r.followers, r.following, r.follows > 0)))
+        Ok(r.map_or((0, 0, false, false), |r| (r.followers, r.following, r.follows > 0, r.follows_back > 0)))
     }
 
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {

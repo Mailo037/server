@@ -8,20 +8,21 @@
 //! - `PUT|DELETE /v1/profile/avatar|banner`: the image as the raw body.
 //! - `PUT /v1/profile/recent`: the songs played last (`{"tracks": [...]}`),
 //!   kept only while `show_recent` is on.
-//! - `PUT /v1/profile/top`: the most played songs (same body), kept only
+//! - `PUT /v1/profile/top`: the most played songs and optional taste shares, kept only
 //!   while `show_top` is on.
 //! - `PUT /v1/profile/now`: the song playing right now (`{"track": {...}}`,
 //!   `{"track": null}` when playback stops), kept a few minutes and only
 //!   while `show_now` is on.
 //! - `PUT /v1/profile/artists`: the top artist names (`{"names": [...]}`),
 //!   kept only while `show_artists` is on.
+//! - `PUT|DELETE /v1/profiles/{handle}/block`: block or unblock an account.
 //! - `GET /v1/profiles/{handle}`: [`PublicProfile`].
 //! - `PUT|DELETE /v1/profiles/{handle}/follow`: follow a person or stop.
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
 //! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner, a shown
 //!   playlist's cover or the cover of a shared playlist (see `collab`).
 
-use super::store::{Profile, ProfileLink, User};
+use super::store::{Profile, ProfileLink, TasteMatch, User};
 use super::{hex, image, is_sha256_hex, json_body, method, store_err, to_webp, Accounts};
 use crate::error::ApiErr;
 use crate::server::{Request, Response};
@@ -80,6 +81,8 @@ pub struct ProfileSettings {
     /// The top artists are shown.
     #[serde(default)]
     pub show_artists: bool,
+    pub taste_match: TasteMatch,
+    pub blocked: Vec<String>,
     /// Order of the sections on the profile.
     #[serde(default)]
     pub sections: Vec<String>,
@@ -110,6 +113,7 @@ pub struct ProfilePatch {
     pub show_top: Option<bool>,
     pub show_now: Option<bool>,
     pub show_artists: Option<bool>,
+    pub taste_match: Option<TasteMatch>,
     pub sections: Option<Vec<String>>,
     pub playlists: Option<Vec<String>>,
     /// Replaces all links (empty values are dropped).
@@ -167,6 +171,80 @@ pub struct ProfilePlaylist {
     pub preview: Vec<serde_json::Value>,
 }
 
+/// Positive tag shares used only on the server. Never include these in a profile response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchSummary {
+    genres: Vec<(String, u8)>,
+    moods: Vec<(String, u8)>,
+    eras: Vec<(String, u8)>,
+}
+
+impl MatchSummary {
+    fn valid(&self) -> bool {
+        let label = |s: &str| !s.trim().is_empty() && s.len() <= 96 && !s.contains(char::is_control);
+        self.genres.len() <= 10 && self.moods.len() <= 8 && self.eras.len() <= 5
+            && self.genres.iter().chain(&self.moods).chain(&self.eras)
+                .all(|(name, share)| label(name) && (1..=100).contains(share))
+    }
+
+    fn percent(&self, other: &Self, mine: &[serde_json::Value], theirs: &[serde_json::Value]) -> Option<u8> {
+        use std::collections::{BTreeMap, HashSet};
+        fn shares(tags: &[(String, u8)]) -> BTreeMap<String, f64> {
+            let mut out = BTreeMap::new();
+            let total: f64 = tags.iter().map(|(_, v)| f64::from(*v)).sum();
+            for (name, value) in tags {
+                *out.entry(name.trim().to_lowercase()).or_default() += f64::from(*value) / total;
+            }
+            out
+        }
+        let mut sum = 0.0;
+        let mut weights = 0.0;
+        for (a, b, weight) in [
+            (&self.genres, &other.genres, 45.0),
+            (&self.moods, &other.moods, 25.0),
+            (&self.eras, &other.eras, 15.0),
+        ] {
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            // Pair the fraction common to both listeners, independent of rounding or missing tags.
+            let right = shares(b);
+            let overlap: f64 = shares(a).into_iter()
+                .map(|(k, v)| v.min(*right.get(&k).unwrap_or(&0.0))).sum();
+            sum += weight * overlap;
+            weights += weight;
+        }
+        let artists = |tracks: &[serde_json::Value]| -> HashSet<String> {
+            tracks.iter().filter_map(|t| t["artist"].as_str())
+                .map(crate::merge::normalize_artist).filter(|a| !a.is_empty()).collect()
+        };
+        let a = artists(mine);
+        let b = artists(theirs);
+        if !a.is_empty() && !b.is_empty() {
+            sum += 15.0 * a.intersection(&b).count() as f64 / a.union(&b).count() as f64;
+            weights += 15.0;
+        }
+        (weights > 0.0).then(|| (100.0 * sum / weights).round() as u8)
+    }
+}
+
+// Store the summary with the songs it describes. Older snapshots are bare arrays.
+#[derive(Serialize, Deserialize)]
+struct TopSnapshot {
+    tracks: Vec<serde_json::Value>,
+    summary: MatchSummary,
+}
+
+fn profile_top(p: &Profile) -> (Vec<serde_json::Value>, Option<MatchSummary>) {
+    let Some(raw) = &p.top else { return (vec![], None) };
+    if let Ok(snapshot) = serde_json::from_str::<TopSnapshot>(raw) {
+        (snapshot.tracks, Some(snapshot.summary))
+    } else {
+        (serde_json::from_str(raw).unwrap_or_default(), None)
+    }
+}
+
 /// What a viewer sees (`GET /v1/profiles/{handle}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicProfile {
@@ -196,6 +274,9 @@ pub struct PublicProfile {
     /// The viewer follows this person.
     #[serde(default)]
     pub follows: bool,
+    pub can_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_percent: Option<u8>,
     /// Links to other services (shown while the profile is public).
     #[serde(default)]
     pub links: Vec<ProfileLink>,
@@ -227,13 +308,23 @@ pub fn badges_of(user: &User, p: &Profile, admin: bool) -> Vec<String> {
     out
 }
 
-fn settings_of(p: &Profile, collab: Vec<String>, supporter_tier: Option<u8>) -> ProfileSettings {
+fn can_match(p: &Profile, follows: bool, follows_back: bool) -> bool {
+    p.public && p.show_top && match p.taste_match {
+        TasteMatch::Everyone => true,
+        TasteMatch::Mutual => follows && follows_back,
+        TasteMatch::Nobody => false,
+    }
+}
+
+fn settings_of(p: &Profile, blocked: Vec<String>, collab: Vec<String>, supporter_tier: Option<u8>) -> ProfileSettings {
     ProfileSettings {
         public: p.public,
         show_recent: p.show_recent,
         show_top: p.show_top,
         show_now: p.show_now,
         show_artists: p.show_artists,
+        taste_match: p.taste_match,
+        blocked,
         sections: clean_sections(&p.sections),
         playlists: p.playlists.clone(),
         avatar: p.avatar.clone(),
@@ -258,6 +349,16 @@ impl Accounts {
         Ok(self.store.profile(user_id).await.map_err(store_err)?.unwrap_or_default())
     }
 
+    async fn match_percent(&self, viewer: Option<&User>, top: &[serde_json::Value], summary: Option<&MatchSummary>) -> Result<Option<u8>, ApiErr> {
+        let (Some(viewer), Some(summary)) = (viewer, summary) else { return Ok(None) };
+        let p = self.profile_of(&viewer.id).await?;
+        if !p.public || !p.show_top || p.taste_match == TasteMatch::Nobody {
+            return Ok(None);
+        }
+        let (mine, taste) = profile_top(&p);
+        Ok(taste.and_then(|taste| taste.percent(summary, &mine, top)))
+    }
+
     /// A shown playlist's synced value (`name`, `tracks`, `cover`), if it still exists.
     async fn shown_playlist(&self, user: &User, p: &Profile, id: &str) -> Result<Option<serde_json::Value>, ApiErr> {
         if !p.playlists.iter().any(|x| x == id) {
@@ -270,6 +371,21 @@ impl Accounts {
     pub(super) async fn profile_route(&self, svc: &Services, req: &Request, path: &str) -> Result<Response, ApiErr> {
         let m = req.method;
         if let Some(rest) = path.strip_prefix("/v1/profiles/") {
+            if let Some(handle) = rest.strip_suffix("/block") {
+                if !matches!(m, Method::Put | Method::Delete) {
+                    return Err(method());
+                }
+                let a = self.auth(svc, req).await?;
+                self.limit(svc, &format!("prof-block:{}", a.user.id), 60, 60).await?;
+                let gone = || ApiErr::not_found("no such profile");
+                let handle = super::normalize_handle(handle).map_err(|_| gone())?;
+                let other = self.store.user_by_handle(&handle).await.map_err(store_err)?.ok_or_else(gone)?;
+                if other.id == a.user.id {
+                    return Err(ApiErr::bad_request("you cannot block yourself"));
+                }
+                self.store.set_user_block(&a.user.id, &other.id, m == Method::Put).await.map_err(store_err)?;
+                return Ok(Response::json(200, &serde_json::json!({})));
+            }
             if let Some(handle) = rest.strip_suffix("/follow") {
                 if !matches!(m, Method::Put | Method::Delete) {
                     return Err(method());
@@ -305,7 +421,7 @@ impl Accounts {
             ("/v1/profile", Method::Get) => {
                 let collab = self.collab_owned(&a.user.id).await?;
                 let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
-                Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
+                Ok(Response::json(200, &settings_of(&p, self.store.blocked_handles(&a.user.id).await.map_err(store_err)?, collab, supporter_tier)))
             }
             ("/v1/profile", Method::Patch) => {
                 let r: ProfilePatch = json_body(req, 16 * 1024)?;
@@ -370,13 +486,22 @@ impl Accounts {
                     p.color = (!c.is_empty()).then_some(c);
                 }
                 p.updated_at = now;
-                self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
+                if let Some(audience) = r.taste_match {
+                    p.taste_match = audience;
+                }
+                if !p.public || p.taste_match == TasteMatch::Nobody {
+                    let (tracks, summary) = profile_top(&p);
+                    if summary.is_some() {
+                        p.top = Some(serde_json::Value::Array(tracks).to_string());
+                    }
+                }
+                self.store.save_profile(&a.user.id, &p, r.taste_match).await.map_err(store_err)?;
                 if rebuild {
                     self.public_rebuild(&a.user.id, &p).await?;
                 }
                 let collab = self.collab_owned(&a.user.id).await?;
                 let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
-                Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
+                Ok(Response::json(200, &settings_of(&p, self.store.blocked_handles(&a.user.id).await.map_err(store_err)?, collab, supporter_tier)))
             }
             ("/v1/profile/now", Method::Put) => {
                 self.limit(svc, &format!("prof-now:{}", a.user.id), 60, 60).await?;
@@ -420,6 +545,7 @@ impl Accounts {
                 #[derive(Deserialize)]
                 struct Recent {
                     tracks: Vec<serde_json::Value>,
+                    match_summary: Option<MatchSummary>,
                 }
                 let r: Recent = json_body(req, MAX_RECENT_BYTES)?;
                 if !r.tracks.iter().all(|t| t.is_object()) {
@@ -429,11 +555,18 @@ impl Accounts {
                     return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
                 }
                 let tracks: Vec<_> = r.tracks.into_iter().take(MAX_RECENT).collect();
-                let list = Some(serde_json::Value::Array(tracks).to_string());
                 if top {
-                    p.top = list;
+                    p.top = Some(match r.match_summary.filter(|_| p.public && p.taste_match != TasteMatch::Nobody && !tracks.is_empty()) {
+                        Some(summary) => {
+                            if !summary.valid() {
+                                return Err(ApiErr::bad_request("invalid taste summary"));
+                            }
+                            serde_json::json!(TopSnapshot { tracks, summary }).to_string()
+                        }
+                        None => serde_json::Value::Array(tracks).to_string(),
+                    });
                 } else {
-                    p.recent = list;
+                    p.recent = Some(serde_json::Value::Array(tracks).to_string());
                 }
                 p.updated_at = now;
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
@@ -478,7 +611,7 @@ impl Accounts {
                     self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                     let collab = self.collab_owned(&a.user.id).await?;
                     let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
-                    Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
+                    Ok(Response::json(200, &settings_of(&p, self.store.blocked_handles(&a.user.id).await.map_err(store_err)?, collab, supporter_tier)))
                 }).await
             }
             ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/artists" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
@@ -493,12 +626,19 @@ impl Accounts {
         if user.id == me.id {
             return Err(ApiErr::bad_request("you cannot follow yourself"));
         }
-        if on && !self.profile_of(&user.id).await?.public {
+        let p = self.profile_of(&user.id).await?;
+        if (on && !p.public) || self.store.blocked_pair(&me.id, &user.id).await.map_err(store_err)? {
             return Err(gone());
         }
         self.store.set_user_follow(&me.id, &user.id, on, now).await.map_err(store_err)?;
-        let (followers, following, follows) = self.store.user_follow_stats(&user.id, Some(&me.id)).await.map_err(store_err)?;
-        Ok(Response::json(200, &serde_json::json!({ "followers": followers, "following": following, "follows": follows })))
+        let (followers, following, follows, follows_back) = self.store.user_follow_stats(&user.id, Some(&me.id)).await.map_err(store_err)?;
+        let allowed = can_match(&p, follows, follows_back);
+        let percent = if allowed {
+            let (top, summary) = profile_top(&p);
+            self.match_percent(Some(me), &top, summary.as_ref()).await?
+        } else { None };
+        Ok(Response::json(200, &serde_json::json!({ "followers": followers, "following": following,
+            "follows": follows, "can_match": allowed, "match_percent": percent })))
     }
 
     async fn view(&self, viewer: Option<&User>, rest: &str, now_ms: u64) -> Result<Response, ApiErr> {
@@ -507,8 +647,18 @@ impl Accounts {
         let gone = || ApiErr::not_found("no such profile");
         let handle = super::normalize_handle(raw).map_err(|_| gone())?;
         let user = self.store.user_by_handle(&handle).await.map_err(store_err)?.ok_or_else(gone)?;
-        let p = self.profile_of(&user.id).await?;
         let own = viewer.is_some_and(|v| user.id == v.id);
+        if !own {
+            let denied = match viewer {
+                Some(v) => self.store.blocked_pair(&v.id, &user.id).await.map_err(store_err)?,
+                // Anonymous image links cannot identify a blocked viewer.
+                None => self.store.has_blocks(&user.id).await.map_err(store_err)?,
+            };
+            if denied {
+                return Err(gone());
+            }
+        }
+        let p = self.profile_of(&user.id).await?;
         let open = p.public || own;
         match (parts.next(), parts.next()) {
             (None, _) => {
@@ -533,10 +683,7 @@ impl Accounts {
                     (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
                     _ => vec![],
                 };
-                let top = match (&p.top, open && p.show_top) {
-                    (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
-                    _ => vec![],
-                };
+                let (top, summary) = if open && p.show_top { profile_top(&p) } else { (vec![], None) };
                 let now = match open && p.show_now {
                     true => self.store.mcp_get(NOW_SCOPE, &user.id, now_ms).await.map_err(store_err)?.and_then(|v| serde_json::from_str(&v).ok()),
                     false => None,
@@ -544,10 +691,13 @@ impl Accounts {
                 let admin = self.store.admins().await.map_err(store_err)?.contains(&user.id);
                 let badges = badges_of(&user, &p, admin);
                 let supporter_tier = self.supporter_tier(&user.id, &p, now_ms).await;
-                let (followers, following, follows) = self.store.user_follow_stats(&user.id, viewer.map(|v| v.id.as_str())).await.map_err(store_err)?;
+                let (followers, following, follows, follows_back) = self.store.user_follow_stats(&user.id, viewer.map(|v| v.id.as_str())).await.map_err(store_err)?;
+                let allowed = !own && can_match(&p, follows, follows_back);
                 Ok(Response::json(
                     200,
                     &PublicProfile {
+                        can_match: allowed,
+                        match_percent: if allowed { self.match_percent(viewer, &top, summary.as_ref()).await? } else { None },
                         handle: user.handle,
                         created_at: user.created_at,
                         avatar: p.avatar,
@@ -638,7 +788,7 @@ impl Accounts {
                     return Err(missing());
                 };
                 let (bytes, ct) = blobs.get(&key).await.map_err(store_err)?.ok_or_else(missing)?;
-                Ok(image(200, bytes, &ct, "private, max-age=31536000, immutable"))
+                Ok(image(200, bytes, &ct, "private, no-store"))
             }
             _ => Err(ApiErr::not_found("unknown endpoint")),
         }
