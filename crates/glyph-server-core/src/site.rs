@@ -584,6 +584,13 @@ fn hidden_robots() -> String {
     format!("# Not a page for search engines; the site is {}\nUser-agent: *\nDisallow: /\n", main_origin())
 }
 
+fn omit_id_sitemap(robots: &str) -> String {
+    robots
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end_matches(['\r', '\n']) != "Sitemap: {ORIGIN}/sitemap.xml")
+        .collect()
+}
+
 /// The sitemap of one host: only the pages that live on that host, so no
 /// page is listed twice. Glyph ID has no indexable landing page.
 fn sitemap(req: &Request) -> Option<String> {
@@ -793,7 +800,7 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
             let host = o.split_once("://").map_or(o.as_str(), |x| x.1).to_string();
             let raw = String::from_utf8_lossy(bytes);
             let raw = if *fpath == "/robots.txt" && site_host(req) == SiteHost::Id {
-                raw.replace("\nSitemap: {ORIGIN}/sitemap.xml\n", "")
+                omit_id_sitemap(&raw)
             } else {
                 raw.into_owned()
             };
@@ -936,6 +943,16 @@ mod tests {
         let br_html = String::from_utf8_lossy(br.bytes().unwrap()).to_string();
         assert_eq!(br.status, 200);
         assert!(br_html.contains("Glyph Browser") && br_html.contains("glyph://settings") && !br_html.contains("<!--COMPASS-->"));
+    }
+
+    #[test]
+    fn id_robots_omits_only_its_sitemap_with_lf_or_crlf() {
+        let directive = "Sitemap: {ORIGIN}/sitemap.xml";
+        for eol in ["\n", "\r\n"] {
+            let input = format!("User-agent: *{eol}{directive}{eol}Disallow: /account/{eol}Sitemap: https://example.com/other.xml{eol}{directive}");
+            let expected = format!("User-agent: *{eol}Disallow: /account/{eol}Sitemap: https://example.com/other.xml{eol}");
+            assert_eq!(omit_id_sitemap(&input), expected);
+        }
     }
 
     #[test]
